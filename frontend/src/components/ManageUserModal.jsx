@@ -15,9 +15,40 @@ import WorkScheduleFields from './WorkScheduleFields';
 import { formatDate, todayStr } from '../utils/format';
 import { roleLabel } from '../utils/labels';
 import { MIN_PASSWORD, hasErrors, validateNewPassword, validateWorkSchedule } from '../utils/validation';
-import { workFormFrom, workPayload } from '../utils/workSchedule';
+import { scheduleSummary, workFormFrom, workPayload } from '../utils/workSchedule';
 
 const EMPTY_PASSWORD = { password: '', confirm: '' };
+
+const dayBefore = (date) => new Date(Date.parse(`${date}T00:00:00Z`) - 864e5).toISOString().slice(0, 10);
+
+// The schedules the employee has had, newest first, each with the dates it
+// was in force: the monthly sheet counts every day on the one in force then
+function ScheduleHistory({ history = [] }) {
+  if (history.length < 2) return null;
+  const rows = [...history].reverse();
+  return (
+    <details className="schedule-history">
+      <summary>سجل الدوام ({history.length === 2 ? 'جدولان' : `${history.length} جداول`})</summary>
+      <ul>
+        {rows.map((e, i) => {
+          const s = scheduleSummary({ workSchedule: { days: e.days }, weeklyOffDays: e.weeklyOffDays });
+          return (
+            <li key={e.from} title={s.breakdown}>
+              <strong dir="ltr">
+                {i === 0 ? `${e.from} →` : `${e.from} → ${dayBefore(rows[i - 1].from)}`}
+              </strong>
+              {i === 0 && <span className="badge success">الحالي</span>}
+              {e.inferred && <span className="badge muted">مستنتج من سجلات الحضور</span>}
+              <span>
+                {s.hours} · {s.details}
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+    </details>
+  );
+}
 
 // Admin-only actions on one account: working hours (employees), new password,
 // device reset, activate/deactivate, and delete (moving the person's team
@@ -42,7 +73,11 @@ export default function ManageUserModal({ user, onClose, onDeleted }) {
   }));
   const [work, setWork] = useState(() => workFormFrom(user));
   const [workErrors, setWorkErrors] = useState({});
-  const [applyMonth, setApplyMonth] = useState(false);
+  // Today, or the date of a change already scheduled for later (the form shows that schedule)
+  const [effectiveFrom, setEffectiveFrom] = useState(() => {
+    const latest = user.scheduleHistory?.[user.scheduleHistory.length - 1]?.from;
+    return latest && latest > todayStr() ? latest : todayStr();
+  });
   const [pw, setPw] = useState(EMPTY_PASSWORD);
   const [pwErrors, setPwErrors] = useState({});
   const [feedback, setFeedback] = useState(null);
@@ -85,15 +120,26 @@ export default function ManageUserModal({ user, onClose, onDeleted }) {
     const found = validateWorkSchedule(work);
     setWorkErrors(found);
     if (hasErrors(found)) return;
+    if (!effectiveFrom) {
+      setWorkErrors({ effectiveFrom: 'حدّد تاريخ سريان الدوام' });
+      return;
+    }
     setFeedback(null);
     try {
-      const applyFrom = applyMonth ? `${todayStr().slice(0, 8)}01` : undefined;
-      const res = await updateUser({ id: user.id, ...workPayload(work), applyFrom }).unwrap();
+      const res = await updateUser({ id: user.id, ...workPayload(work), effectiveFrom }).unwrap();
+      const from = res.effectiveFrom || null;
       setFeedback({
         type: 'success',
-        text: `تم حفظ دوام ${user.name}.` + (applyMonth ? ` وأُعيد حساب ${res.reapplied} من أيام هذا الشهر المسجّلة حسب الدوام الجديد.` : ''),
+        text: [
+          from ? `تم حفظ دوام ${user.name}، ويسري من ${from}. الأيام السابقة لم تتغير: تبقى محسوبة على الدوام الذي كان سارياً فيها.` : `تم حفظ دوام ${user.name}.`,
+          res.keptToday ? 'سجّل حضوره اليوم، فيبقى اليوم على دوامه السابق ويسري الجديد من الغد.' : '',
+          res.recountedLeaves?.length
+            ? `وأُعيد عدّ أيام ${res.recountedLeaves.length === 1 ? 'إجازة' : `${res.recountedLeaves.length} إجازات`} حسب أيام الإجازة الأسبوعية الجديدة (${res.recountedLeaves.map((l) => `${l.number}: ${l.days}`).join('، ')}).`
+            : '',
+        ]
+          .filter(Boolean)
+          .join(' '),
       });
-      setApplyMonth(false);
     } catch (err) {
       setFeedback({ type: 'error', text: err?.data?.message || 'تعذر حفظ الدوام. حاول مرة أخرى.' });
     }
@@ -205,21 +251,35 @@ export default function ManageUserModal({ user, onClose, onDeleted }) {
           <section className="manage-section">
             <h3>الدوام والاستثناءات</h3>
             <p className="form-note">
-              تُعتمد ساعات الدوام ويوم الإجازة لكل يوم عند أول تسجيل حضور فيه، فلا يتغير ما سُجّل سابقاً. أما السماح بتعدد
-              الحضور فيسري فوراً.
+              يسري الدوام الجديد (الساعات وأيام الإجازة الأسبوعية) من اليوم أو من تاريخ لاحق تحدده، ولا يُطبَّق على أي يوم مضى: كل يوم
+              مضى مقفل على الدوام الذي كان سارياً فيه، فلا يتحول يوم دوام سابق إلى «عمل في إجازة» ولا يوم إجازة سابق إلى غياب. أما
+              السماح بتعدد الحضور فيسري فوراً.
             </p>
+            <ScheduleHistory history={(users.find((u) => u.id === user.id) || user).scheduleHistory} />
             <form onSubmit={saveWork} noValidate>
               <WorkScheduleFields idPrefix="manage-work" value={work} errors={workErrors} onChange={handleWorkChange} />
-              <label className="check-row" htmlFor="manage-work-apply">
-                <input id="manage-work-apply" type="checkbox" checked={applyMonth} onChange={(e) => setApplyMonth(e.target.checked)} />
-                <span>
-                  <strong>تطبيق الدوام أيضاً على الأيام المسجّلة من بداية هذا الشهر</strong>
-                  <small>
-                    يُعاد حساب الساعات والتأخير والانصراف المبكر لتلك الأيام حسب هذا الدوام. اتركه دون تحديد إن تغيّر الدوام من
-                    اليوم فقط.
-                  </small>
-                </span>
-              </label>
+              <Field
+                id="manage-work-from"
+                label="يسري هذا الدوام من تاريخ"
+                required
+                error={workErrors.effectiveFrom}
+                hint={
+                  'اليوم أو تاريخ لاحق فقط. الأيام الماضية مقفلة على الدوام الذي كان سارياً فيها ولا يغيّرها أي تعديل، وإن سجّل الموظف حضوره اليوم فيسري الجديد من الغد.'
+                }
+              >
+                <input
+                  id="manage-work-from"
+                  type="date"
+                  dir="ltr"
+                  min={todayStr()}
+                  value={effectiveFrom}
+                  onChange={(e) => {
+                    setEffectiveFrom(e.target.value);
+                    setWorkErrors((prev) => ({ ...prev, effectiveFrom: undefined }));
+                  }}
+                  aria-invalid={!!workErrors.effectiveFrom}
+                />
+              </Field>
               <button type="submit" className="btn" disabled={updating}>
                 {updating ? 'جارٍ الحفظ...' : 'حفظ الدوام'}
               </button>

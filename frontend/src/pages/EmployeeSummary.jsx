@@ -50,7 +50,7 @@ export default function EmployeeSummary() {
       acc[r.status] = (acc[r.status] || 0) + 1;
       return acc;
     },
-    { Completed: 0, Incomplete: 0, Absent: 0 }
+    { Completed: 0, Incomplete: 0, Absent: 0, OnLeave: 0 }
   );
 
   const overtimeThisMonth = (otData?.requests || []).filter((o) => o.date >= from && o.date <= to);
@@ -127,6 +127,7 @@ export default function EmployeeSummary() {
               { label: statusLabel('Completed'), count: statusCounts.Completed, color: 'var(--color-success)' },
               { label: statusLabel('Incomplete'), count: statusCounts.Incomplete, color: 'var(--color-warning)' },
               { label: statusLabel('Absent'), count: statusCounts.Absent, color: 'var(--color-danger)' },
+              { label: statusLabel('OnLeave'), count: statusCounts.OnLeave, color: 'var(--color-primary)' },
             ]}
           />
         </div>

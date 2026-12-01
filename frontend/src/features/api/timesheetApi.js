@@ -12,12 +12,9 @@ export const timesheetApi = apiSlice.injectEndpoints({
       query: ({ userId, ...params }) => ({ url: userId ? `/timesheets/user/${userId}` : '/timesheets/me', params }),
       providesTags: ['Attendance', 'Overtime', 'TimeLeave', 'Leave'],
     }),
-    // Admin: recalculate recorded days on the employee's current schedule
-    reapplySchedule: builder.mutation({
-      query: ({ userId, from, to }) => ({ url: `/timesheets/user/${userId}/reapply`, method: 'POST', body: { from, to } }),
-      invalidatesTags: ['Attendance', 'Report'],
-    }),
+    // No endpoint re-plans recorded days on a newer schedule: a recorded
+    // day keeps the plan it was recorded on (backend/models/Attendance.js)
   }),
 });
 
-export const { useGetTimesheetSummaryQuery, useGetTimesheetQuery, useReapplyScheduleMutation } = timesheetApi;
+export const { useGetTimesheetSummaryQuery, useGetTimesheetQuery } = timesheetApi;

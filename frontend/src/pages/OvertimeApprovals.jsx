@@ -5,7 +5,7 @@ import DateRangeFilter from '../components/DateRangeFilter';
 import PageHeader from '../components/PageHeader';
 import Alert from '../components/Alert';
 import Loading from '../components/Loading';
-import { formatHours } from '../utils/format';
+import { formatHours, formatMinutes } from '../utils/format';
 import { statusLabel } from '../utils/labels';
 import {
   useGetAllOvertimeForReviewerQuery,
@@ -39,7 +39,24 @@ export default function OvertimeApprovals() {
   const columns = [
     { key: 'employee', label: 'الموظف', value: (r) => r.user?.name },
     { key: 'date', label: 'التاريخ', value: (r) => r.date },
-    { key: 'requestedHours', label: 'الساعات', value: (r) => formatHours(r.requestedHours) },
+    { key: 'requestedHours', label: 'الساعات المطلوبة', value: (r) => formatHours(r.requestedHours) },
+    {
+      // What the day's punches show, after its lateness was made up
+      key: 'recorded',
+      label: 'الإضافي المسجّل',
+      value: (r) =>
+        r.onLeaveDay ? 'يوم مجاز' : r.recordedExtraMinutes == null ? '-' : r.recordedExtraMinutes ? formatMinutes(r.recordedExtraMinutes) : '0',
+      render: (r) => {
+        if (r.onLeaveDay) return <span className="badge danger">يوم مجاز (إجازة معتمدة)</span>;
+        if (r.recordedExtraMinutes == null) return '-';
+        const short = r.requestedHours * 60 > r.recordedExtraMinutes + 1;
+        return (
+          <span className={short ? 'badge warning' : undefined} title={short ? 'المطلوب أكثر من الوقت الإضافي المسجّل' : undefined}>
+            {r.recordedExtraMinutes ? formatMinutes(r.recordedExtraMinutes) : '0'}
+          </span>
+        );
+      },
+    },
     { key: 'reason', label: 'السبب', value: (r) => r.reason, wrap: true },
     { key: 'status', label: 'الحالة', value: (r) => statusLabel(r.status), render: (r) => <StatusBadge status={r.status} /> },
     {

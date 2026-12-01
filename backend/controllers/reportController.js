@@ -74,6 +74,12 @@ const getDailyReport = asyncHandler(async (req, res) => {
       edited: !!r.edits?.length,
       overtimeMinutes: r.overtimeMinutes || 0,
       leaveMinutes: r.leaveMinutes || 0,
+      // Extra time that made up lateness / early leave the same day
+      compensatedMinutes: r.compensatedMinutes || 0,
+      // A day of an approved leave: مجاز, its punches not counted
+      onLeave: r.leaveDay?.request ? { number: r.leaveDay.number, typeName: r.leaveDay.typeName } : null,
+      // Checked in during مجاز time: not counted
+      ignoredMinutes: r.ignoredMinutes || 0,
     };
   });
 
@@ -104,6 +110,10 @@ const exportDailyReportCsv = asyncHandler(async (req, res) => {
     'Day Off',
     'Missed Punch-out',
     'Overtime (min)',
+    'Lateness Made Up by Extra Time (min)',
+    'Time Leave (min)',
+    'On Approved Leave',
+    'Punched During Leave, Not Counted (min)',
     'Face Verified',
   ];
 
@@ -123,6 +133,10 @@ const exportDailyReportCsv = asyncHandler(async (req, res) => {
     r.schedule?.dayOff ? 'Yes' : 'No',
     r.missedPunchOut ? 'Yes' : 'No',
     r.overtimeMinutes || 0,
+    r.compensatedMinutes || 0,
+    r.leaveMinutes || 0,
+    r.leaveDay?.request ? `${r.leaveDay.typeName} ${r.leaveDay.number}` : '',
+    r.ignoredMinutes || 0,
     r.workSessions().some((s) => s.punchIn?.faceDistance != null) ? 'Yes' : 'No',
   ]);
 

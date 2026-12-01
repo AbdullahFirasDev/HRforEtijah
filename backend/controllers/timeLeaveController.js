@@ -270,7 +270,7 @@ const grantLeave = asyncHandler(async (req, res) => {
 // @access Private (manager: their team, admin: everyone)
 const updateLeave = asyncHandler(async (req, res) => {
   const { type, from, to, reason, leaveReason } = req.body;
-  const leave = await TimeLeave.findById(req.params.id).populate('user', 'name email manager workSchedule weeklyOffDays');
+  const leave = await TimeLeave.findById(req.params.id).populate('user', 'name email manager workSchedule weeklyOffDays scheduleHistory createdAt');
   if (!leave) throw new ApiError(404, 'الزمنية غير موجودة');
   assertOversees(req.user, leave.user);
   if (!['Pending', 'Approved'].includes(leave.status)) throw new ApiError(409, 'لا يمكن تعديل زمنية مرفوضة أو ملغاة');

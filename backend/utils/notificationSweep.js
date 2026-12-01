@@ -69,7 +69,7 @@ const periodsInProgress = (plan, date, now) => {
 
 const remindCheckIn = async (now) => {
   const today = todayLocal();
-  const employees = await User.find({ role: 'employee', isActive: true }).select('workSchedule weeklyOffDays').lean();
+  const employees = await User.find({ role: 'employee', isActive: true }).select('workSchedule weeklyOffDays scheduleHistory').lean();
   const candidates = employees.filter((u) => periodsInProgress(dayPlan(u, today), today, now).length);
   if (!candidates.length) return;
   const ids = candidates.map((u) => u._id);

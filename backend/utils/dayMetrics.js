@@ -8,15 +8,23 @@ const { planShifts, targetHours, toMinutes } = require('./schedule');
 // from the punches (utils/timesheet.js), so old records are always counted
 // by the current rules.
 //
-// Every minute of a planned period the employee wasn't checked in is a hole:
-//   late   before the first check-in of the period (also: coming back
-//          later than a time leave allowed)
+// Approved leave is مجاز, never work:
+//   - a day of an approved leave (إجازة) asks for nothing and counts nothing,
+//     even if the employee checked in (`onLeave`; the checked-in time is only
+//     reported, as `ignoredMinutes`);
+//   - the window of an approved time leave is مجاز time: it is excused, and
+//     any time the employee stayed checked in during it counts neither as work
+//     nor as overtime (also `ignoredMinutes`).
+//
+// Every other minute of a planned period the employee wasn't checked in is a
+// hole:
+//   late   before the first check-in of the period, or coming back later
+//          than a time leave allowed
 //   early  after the last check-out of the period
 //   gap    stepping out in the middle of the period without a time leave
 //   missed a whole period with no check-in at all
-// The part of a hole inside an approved time leave is excused, whatever the
-// leave's type and whether or not the employee confirmed it in the app.
-// Every minute worked outside the planned periods is a plus:
+// Every minute worked outside the planned periods (and outside time leaves)
+// is a plus:
 //   earlyArrival  before the start of the period the check-in belongs to
 //   overtime      everything else (after the end, between periods, days off)
 //
@@ -25,17 +33,25 @@ const { planShifts, targetHours, toMinutes } = require('./schedule');
 // (short = gaps + missed periods, or the hours missing on a flexible day),
 // which is the day's balance (الفرق). Punches count in whole minutes (the
 // seconds are dropped), so both sides are equal to the minute.
+//
+// Offsetting (المقاصة): within a day, the extra time (early arrival, then
+// overtime) first makes up the time owed (lateness, then early leave, then
+// the rest), so nobody is both docked for being late and paid overtime for
+// the same day. The minute counts returned are what is left after that; the
+// counts before it are in `actual`, and `compensatedMinutes` is how much was
+// made up. The balance is the same either way.
 
 const MINUTE = 60e3;
 // Raised whenever these rules change: saved days of an older version are
 // recalculated (utils/recalcAttendance.js)
-const CALC_VERSION = 2;
+const CALC_VERSION = 4;
 
 const tzOf = (plan) => plan?.timezone || APP_TIMEZONE;
 const overlap = (a0, a1, b0, b1) => Math.max(0, Math.min(a1, b1) - Math.max(a0, b0));
 const toMin = (ms) => Math.round(ms / MINUTE);
 const floorMinute = (ms) => Math.floor(ms / MINUTE) * MINUTE;
 const leaveLength = (l) => Math.max(0, toMinutes(l.to) - toMinutes(l.from));
+const sumOf = (list) => list.reduce((sum, [a, b]) => sum + (b - a), 0);
 
 // Sorted, non-overlapping copy of [start, end] intervals
 const merge = (list) => {
@@ -46,6 +62,20 @@ const merge = (list) => {
     if (last && a <= last[1]) last[1] = Math.max(last[1], b);
     else out.push([a, b]);
   }
+  return out;
+};
+
+// [a, b] without the parts inside `cuts` (sorted, non-overlapping)
+const subtract = ([a, b], cuts) => {
+  const out = [];
+  let start = a;
+  for (const [x, y] of cuts) {
+    if (y <= start || x >= b) continue;
+    if (x > start) out.push([start, x]);
+    start = Math.max(start, y);
+    if (start >= b) break;
+  }
+  if (start < b) out.push([start, b]);
   return out;
 };
 
@@ -81,28 +111,88 @@ const empty = () => ({
   gapMinutes: 0,
   missedMinutes: 0,
   shortMinutes: 0,
+  // مجاز: the time approved time leaves excused
   excusedMinutes: 0,
   balanceMinutes: 0,
+  // A day of an approved leave (إجازة): nothing asked, nothing counted
+  onLeave: false,
+  // Checked in during مجاز time (a leave day, a time leave): not counted
+  ignoredMinutes: 0,
+  // Extra time that made up time owed the same day
+  compensatedMinutes: 0,
+  // The counts before offsetting
+  actual: { earlyArrivalMinutes: 0, overtimeMinutes: 0, lateMinutes: 0, earlyLeaveMinutes: 0, shortMinutes: 0 },
   // Unexcused holes, for an admin to turn into a time leave
   uncovered: [],
 });
 
+// Offsets the day's extra time against the time it owes (see the top)
+const offset = (m) => {
+  const actual = {
+    earlyArrivalMinutes: m.earlyArrivalMinutes,
+    overtimeMinutes: m.overtimeMinutes,
+    lateMinutes: m.lateMinutes,
+    earlyLeaveMinutes: m.earlyLeaveMinutes,
+    shortMinutes: m.shortMinutes,
+  };
+  const extra = actual.earlyArrivalMinutes + actual.overtimeMinutes;
+  const owed = actual.lateMinutes + actual.earlyLeaveMinutes + actual.shortMinutes;
+  const made = Math.min(extra, owed);
+  const consume = (keys) => {
+    let left = made;
+    for (const key of keys) {
+      const used = Math.min(m[key], left);
+      m[key] -= used;
+      left -= used;
+    }
+  };
+  consume(['earlyArrivalMinutes', 'overtimeMinutes']);
+  consume(['lateMinutes', 'earlyLeaveMinutes', 'shortMinutes']);
+  // The part of `short` made up comes off the gaps first, then missed periods
+  let madeShort = actual.shortMinutes - m.shortMinutes;
+  const fromGaps = Math.min(m.gapMinutes, madeShort);
+  m.gapMinutes -= fromGaps;
+  madeShort -= fromGaps;
+  m.missedMinutes -= Math.min(m.missedMinutes, madeShort);
+  m.compensatedMinutes = made;
+  m.actual = actual;
+  return m;
+};
+
 // `sessions`: the day's check-in/out pairs; `leaves`: its approved time
-// leaves; `now`: holes of periods that haven't started yet aren't counted
-const dayMetrics = ({ date, plan, sessions, leaves = [], now = Date.now() }) => {
+// leaves; `onLeave`: the day is part of an approved leave (إجازة); `now`:
+// holes of periods that haven't started yet aren't counted
+const dayMetrics = ({ date, plan, sessions, leaves = [], onLeave = false, now = Date.now() }) => {
   const m = empty();
   const periods = periodsOf(sessions);
-  const workedMs = periods.reduce((sum, p) => sum + (p.out != null ? Math.max(0, p.out - p.in) : 0), 0);
-  m.workedMinutes = toMin(workedMs);
-  m.targetMinutes = planMinutes(plan);
+  const closedMs = periods.reduce((sum, p) => sum + (p.out != null ? Math.max(0, p.out - p.in) : 0), 0);
 
-  // A day off: everything worked is extra
+  // An approved leave day: مجاز, whatever was punched
+  if (onLeave) {
+    m.onLeave = true;
+    m.ignoredMinutes = toMin(closedMs);
+    return offset(m);
+  }
+
+  // A day off: everything worked is extra (time leaves don't apply)
   if (plan?.dayOff) {
-    m.targetMinutes = 0;
+    m.workedMinutes = toMin(closedMs);
     m.overtimeMinutes = m.workedMinutes;
     m.balanceMinutes = m.overtimeMinutes;
-    return m;
+    return offset(m);
   }
+
+  const tz = tzOf(plan);
+  const leaveIv = merge(leaves.map((l) => [+zonedInstant(date, l.from, tz), +zonedInstant(date, l.to, tz)]));
+  // Checked-in time outside the time leaves; an open period runs on (end
+  // Infinity) and isn't worked time until it is closed
+  const pieces = periods.flatMap((p) =>
+    subtract([p.in, p.out ?? Infinity], leaveIv).map(([a, b]) => ({ in: a, end: b, open: p.out == null }))
+  );
+  const workedMs = pieces.reduce((sum, p) => sum + (p.open ? 0 : p.end - p.in), 0);
+  m.workedMinutes = toMin(workedMs);
+  m.ignoredMinutes = toMin(closedMs - workedMs);
+  m.targetMinutes = planMinutes(plan);
 
   const shifts = planShifts(plan);
   // No fixed hours: only the day's total counts. A time leave fills a
@@ -113,15 +203,11 @@ const dayMetrics = ({ date, plan, sessions, leaves = [], now = Date.now() }) => 
     m.overtimeMinutes = Math.max(0, m.workedMinutes - m.targetMinutes);
     m.shortMinutes = missing - m.excusedMinutes;
     m.balanceMinutes = m.overtimeMinutes - m.shortMinutes;
-    return m;
+    return offset(m);
   }
 
-  const tz = tzOf(plan);
   const shiftIv = shifts.map((s) => [+zonedInstant(date, s.start, tz), +zonedInstant(date, s.end, tz)]);
-  const leaveIv = merge(leaves.map((l) => [+zonedInstant(date, l.from, tz), +zonedInstant(date, l.to, tz)]));
-  // A period still open covers the rest of the day
-  const cover = merge(periods.map((p) => [p.in, p.out ?? Infinity]));
-  const excusedIn = (a, b) => leaveIv.reduce((sum, [x, y]) => sum + overlap(a, b, x, y), 0);
+  const cover = merge(pieces.map((p) => [p.in, p.end]));
   const bucket = { late: 0, early: 0, gap: 0, missed: 0 };
   let excusedMs = 0;
 
@@ -137,14 +223,15 @@ const dayMetrics = ({ date, plan, sessions, leaves = [], now = Date.now() }) => 
       if (lastEnd < e) holes.push([lastEnd, e, 'early']);
     }
     for (const [a, b, kind] of holes) {
-      const excused = excusedIn(a, b);
-      const left = b - a - excused;
-      // Back later than a leave allowed: that's lateness, not a free gap
-      const counted = kind === 'gap' && excused > 0 ? 'late' : kind;
-      excusedMs += excused;
-      bucket[counted] += left;
-      if (left >= MINUTE) {
-        m.uncovered.push({ kind: counted, from: clockOf(a, tz), to: clockOf(b, tz), minutes: toMin(left), excused: toMin(excused) });
+      // The part inside approved time leaves is مجاز; the rest is owed
+      const owed = subtract([a, b], leaveIv);
+      excusedMs += b - a - sumOf(owed);
+      for (const [x, y] of owed) {
+        // Out in the middle of a period around a time leave: after the
+        // leave's end it is coming back late, before it stepping out early
+        const counted = kind === 'gap' && leaveIv.some(([, to]) => to > a && to <= x) ? 'late' : kind;
+        bucket[counted] += y - x;
+        if (y - x >= MINUTE) m.uncovered.push({ kind: counted, from: clockOf(x, tz), to: clockOf(y, tz), minutes: toMin(y - x) });
       }
     }
   });
@@ -152,15 +239,15 @@ const dayMetrics = ({ date, plan, sessions, leaves = [], now = Date.now() }) => 
   // Time worked outside the planned periods
   let earlyMs = 0;
   let outsideMs = 0;
-  for (const p of periods) {
-    const end = p.out ?? Math.max(p.in, now);
+  for (const p of pieces) {
+    const end = p.end === Infinity ? Math.max(p.in, now) : p.end;
     const next = shiftIv.find(([, e]) => e > p.in);
     const early = next && p.in < next[0] ? Math.max(0, Math.min(end, next[0]) - p.in) : 0;
     earlyMs += early;
     // Overtime only once the period is closed
-    if (p.out != null) {
-      const inShifts = shiftIv.reduce((sum, [s, e]) => sum + overlap(p.in, p.out, s, e), 0);
-      outsideMs += Math.max(0, p.out - p.in - inShifts - early);
+    if (!p.open) {
+      const inShifts = shiftIv.reduce((sum, [s, e]) => sum + overlap(p.in, p.end, s, e), 0);
+      outsideMs += Math.max(0, p.end - p.in - inShifts - early);
     }
   }
 
@@ -173,7 +260,7 @@ const dayMetrics = ({ date, plan, sessions, leaves = [], now = Date.now() }) => 
   m.shortMinutes = m.gapMinutes + m.missedMinutes;
   m.excusedMinutes = toMin(excusedMs);
   m.balanceMinutes = m.earlyArrivalMinutes + m.overtimeMinutes - m.lateMinutes - m.earlyLeaveMinutes - m.shortMinutes;
-  return m;
+  return offset(m);
 };
 
 module.exports = { CALC_VERSION, dayMetrics, leaveLength, planMinutes };

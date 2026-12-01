@@ -4,6 +4,8 @@ export const STATUS_LABELS = {
   Completed: 'مكتمل',
   Incomplete: 'غير مكتمل',
   Absent: 'غائب',
+  // A day of an approved leave: nothing counted
+  OnLeave: 'مجاز',
   Pending: 'قيد الانتظار',
   Approved: 'مقبول',
   Rejected: 'مرفوض',

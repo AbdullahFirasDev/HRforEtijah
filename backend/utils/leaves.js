@@ -2,7 +2,7 @@ const express = require('express');
 const { body } = require('express-validator');
 const ApiError = require('./ApiError');
 const { addDays, todayLocal } = require('./dateUtils');
-const { weekdayOf } = require('./schedule');
+const { offDaysOn, weekdayOf } = require('./schedule');
 const LeaveType = require('../models/LeaveType');
 const LeaveRequest = require('../models/LeaveRequest');
 const LeaveAttachment = require('../models/LeaveAttachment');
@@ -97,12 +97,38 @@ const daysText = (n) => {
 };
 
 // The days a leave counts: every day of the range, or only the employee's
-// working days (their weekly days off from the schedule set by an admin)
+// working days (their weekly days off from the schedule in force on each day)
 const countDays = (user, countMode, start, end) => {
   const all = datesBetween(start, end);
-  const off = user.weeklyOffDays || [];
-  const counted = countMode === 'calendar' ? all : all.filter((d) => !off.includes(weekdayOf(d)));
+  const counted = countMode === 'calendar' ? all : all.filter((d) => !offDaysOn(user, d).includes(weekdayOf(d)));
   return { all, counted };
+};
+
+// After an employee's weekly days off changed: their pending and approved
+// requests counting working days, from `from` on, count the days again, so a
+// day that became a day off no longer uses their balance (and the other way
+// round). Returns the requests that changed.
+const recountLeaves = async (user, from) => {
+  if (!(await leavesReady())) return [];
+  const requests = await LeaveRequest.find({
+    user: user._id,
+    status: { $in: ACTIVE },
+    endDate: { $gte: from },
+    'policy.countMode': { $ne: 'calendar' },
+  });
+  const changed = [];
+  for (const request of requests) {
+    const { counted } = countDays(user, request.policy?.countMode, request.startDate, request.endDate);
+    if (counted.join() === (request.countedDates || []).join()) continue;
+    logger.info(
+      `Leave ${request.number} of ${user.email} recounted after a schedule change: ${request.days} -> ${counted.length} day(s)`
+    );
+    request.countedDates = counted;
+    request.days = counted.length;
+    await request.save();
+    changed.push(request);
+  }
+  return changed;
 };
 
 const daysByYear = (dates) => {
@@ -430,6 +456,7 @@ module.exports = {
   isValidDate,
   daysText,
   countDays,
+  recountLeaves,
   daysByYear,
   checkDates,
   findOverlap,

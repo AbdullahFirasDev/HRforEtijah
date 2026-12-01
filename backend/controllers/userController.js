@@ -9,9 +9,10 @@ const LeaveBalanceEntry = require('../models/LeaveBalanceEntry');
 const asyncHandler = require('../utils/asyncHandler');
 const ApiError = require('../utils/ApiError');
 const { createUserAccount, isFirstSetup, profileFrom } = require('../utils/userAccount');
-const { weeklyHours, workSettingsFrom } = require('../utils/schedule');
-const { reapplySchedule } = require('../utils/attendanceDay');
-const { todayLocal } = require('../utils/dateUtils');
+const { historyEntry, recordScheduleChange, sameEntry, weeklyHours, workSettingsFrom } = require('../utils/schedule');
+const { recountLeaves } = require('../utils/leaves');
+const { addDays, todayLocal } = require('../utils/dateUtils');
+const logger = require('../config/logger');
 const notifyEvents = require('../utils/notifyEvents');
 
 const MAX_USERS = 5000;
@@ -85,18 +86,49 @@ const updateUser = asyncHandler(async (req, res) => {
     if (!manager || user._id.equals(managerId)) throw new ApiError(400, 'المدير المحدد غير صحيح');
   }
 
+  const today = todayLocal();
   const scheduleBefore = scheduleOf(user);
+  const previous = historyEntry(user);
   if (role) user.role = role;
   if (managerId !== undefined) user.manager = managerId || null;
   if (isActive !== undefined) user.isActive = isActive;
   user.set(workSettingsFrom(req.body));
   for (const [field, value] of Object.entries(await profileFrom(req.body, user._id))) user.set(field, value);
 
+  // A new schedule (hours or days off) is in force from `effectiveFrom`:
+  // today or a later date, never a past day. Recorded days are never touched
+  // (their plan is locked, models/Attendance.js), so if the employee already
+  // checked in today the change starts tomorrow. `applyFrom` (sent by older
+  // app versions to apply a schedule to past days) is ignored on purpose.
+  const hoursOrDaysOff = req.body.workSchedule !== undefined || req.body.weeklyOffDays !== undefined;
+  const changed = hoursOrDaysOff && !sameEntry(previous, historyEntry(user));
+  const requested = req.body.effectiveFrom || today;
+  const recordedToday = requested === today && (await Attendance.exists({ user: user._id, date: today }));
+  const effectiveFrom = recordedToday ? addDays(today, 1) : requested;
+  const dated = changed || (hoursOrDaysOff && !!req.body.effectiveFrom);
+  if (dated) recordScheduleChange(user, previous, effectiveFrom, req.user._id);
+
   await user.save();
-  // Optionally recalculate already recorded days on the new schedule
-  const reapplied = req.body.applyFrom ? await reapplySchedule(user, req.body.applyFrom, todayLocal()) : 0;
+  let recountedLeaves = [];
+  if (dated) {
+    // Leave requests count their working days again (only days from the
+    // change on can differ: the schedule before it is unchanged)
+    recountedLeaves = await recountLeaves(user, effectiveFrom);
+    logger.info(
+      `${req.user.email} set the schedule of ${user.email} from ${effectiveFrom}` +
+        (recordedToday ? ' (checked in today: today keeps its plan)' : '') +
+        `; ${recountedLeaves.length} leave request(s) recounted; no recorded day changed`
+    );
+  }
   if (scheduleOf(user) !== scheduleBefore) await notifyEvents.scheduleChanged(user, req.user);
-  res.json({ success: true, user: user.toSafeObject(), reapplied });
+  res.json({
+    success: true,
+    user: user.toSafeObject(),
+    effectiveFrom: dated ? effectiveFrom : null,
+    // The employee had checked in today: today stays on the old plan
+    keptToday: dated && !!recordedToday,
+    recountedLeaves: recountedLeaves.map((r) => ({ number: r.number, days: r.days })),
+  });
 });
 
 // @desc  Admin clears a user's face print; they register it again at their next check-in

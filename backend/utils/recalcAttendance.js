@@ -12,7 +12,7 @@ const path = require('path');
 const Attendance = require('../models/Attendance');
 const logger = require('../config/logger');
 const { CALC_VERSION } = require('./dayMetrics');
-const { loadLeaves, recalcDay } = require('./attendanceDay');
+const { dayLeaveOf, loadLeaves, recalcDay } = require('./attendanceDay');
 
 // Small batches: it runs before the request, so it never races a save of the same day
 const BATCH = 50;
@@ -20,6 +20,8 @@ const stale = { $or: [{ calcVersion: { $exists: false } }, { calcVersion: { $lt:
 
 const recalcRecord = async (record) => {
   record.adoptLegacySession();
+  // Part of an approved leave (إجازة)? Then the day is مجاز
+  record.leaveDay = await dayLeaveOf(record);
   recalcDay(record, await loadLeaves(record));
   try {
     await record.save();

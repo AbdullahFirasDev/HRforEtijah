@@ -7,6 +7,7 @@ const asyncHandler = require('../utils/asyncHandler');
 const ApiError = require('../utils/ApiError');
 const { addDays, todayLocal } = require('../utils/dateUtils');
 const notifyEvents = require('../utils/notifyEvents');
+const { refreshLeaveDays } = require('../utils/attendanceDay');
 const {
   ACTIVE,
   STATUSES,
@@ -255,6 +256,8 @@ const cancelRequest = asyncHandler(async (req, res) => {
     { new: true }
   ).populate('user', USER_FIELDS);
   if (!updated) throw new ApiError(409, 'تغيّرت حالة الطلب للتو. حدّث الصفحة ثم حاول مرة أخرى.');
+  // Its days are no longer مجاز
+  if (before === 'Approved') await refreshLeaveDays(updated.user._id, updated.startDate, updated.endDate);
   await notifyEvents.leaveCancelled(updated, req.user, before === 'Approved');
   res.json({ success: true, request: updated });
 });
@@ -283,6 +286,8 @@ const reviewRequest = asyncHandler(async (req, res) => {
     { new: true }
   ).populate('user', USER_FIELDS);
   if (!updated) throw new ApiError(409, 'تمت مراجعة هذا الطلب مسبقاً أو أُلغي');
+  // Days already recorded in it become مجاز: their punches count for nothing
+  if (status === 'Approved') await refreshLeaveDays(updated.user._id, updated.startDate, updated.endDate);
   await notifyEvents.leaveReviewed(updated, req.user);
   res.json({ success: true, request: updated });
 });
@@ -305,6 +310,8 @@ const revokeRequest = asyncHandler(async (req, res) => {
     { new: true }
   ).populate('user', USER_FIELDS);
   if (!updated) throw new ApiError(409, 'تغيّرت حالة الطلب للتو. حدّث الصفحة ثم حاول مرة أخرى.');
+  // Called back to work: the days recorded in it count as normal days again
+  await refreshLeaveDays(updated.user._id, updated.startDate, updated.endDate);
   await notifyEvents.leaveRevoked(updated, req.user);
   res.json({ success: true, request: updated });
 });

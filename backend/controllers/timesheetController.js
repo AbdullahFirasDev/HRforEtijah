@@ -6,9 +6,7 @@ const asyncHandler = require('../utils/asyncHandler');
 const ApiError = require('../utils/ApiError');
 const { todayLocal } = require('../utils/dateUtils');
 const { TIMESHEET_FIELDS, buildTimesheet } = require('../utils/timesheet');
-const { reapplySchedule } = require('../utils/attendanceDay');
 const { approvedLeaves } = require('../utils/leaves');
-const logger = require('../config/logger');
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_DAYS = 93;
@@ -91,18 +89,7 @@ const getUserTimesheet = asyncHandler(async (req, res) => {
   res.json({ success: true, from: range.from, to: range.to, user: userInfo(user), days: sheet.days, totals: sheet.totals });
 });
 
-// @desc  Recalculate an employee's recorded days in a period on their
-//        current schedule (e.g. days recorded before it was set or changed)
-// @route POST /api/timesheets/user/:id/reapply  { from, to }
-// @access Private (admin)
-const reapplyUserSchedule = asyncHandler(async (req, res) => {
-  const range = rangeOf(req.body || {});
-  const user = await User.findById(req.params.id);
-  if (!user) throw new ApiError(404, 'المستخدم غير موجود');
-  const to = range.to > range.today ? range.today : range.to;
-  const changed = await reapplySchedule(user, range.from, to);
-  logger.info(`${req.user.email} recalculated ${changed} day(s) of ${user.email} (${range.from}..${to}) on the current schedule`);
-  res.json({ success: true, changed });
-});
+// There is deliberately no endpoint to recalculate recorded days on a newer
+// schedule: a recorded day keeps the plan it was recorded on (models/Attendance.js).
 
-module.exports = { getSummary, getUserTimesheet, reapplyUserSchedule };
+module.exports = { getSummary, getUserTimesheet };

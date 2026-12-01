@@ -14,7 +14,7 @@ const { body } = require('express-validator');
 const { protect, authorize } = require('../middleware/auth');
 const validate = require('../middleware/validate');
 const { newUserRules, profileRules } = require('../utils/userAccount');
-const { workSettingsRules } = require('../utils/schedule');
+const { effectiveFromRule, workSettingsRules } = require('../utils/schedule');
 
 const router = express.Router();
 
@@ -29,7 +29,7 @@ router.get('/team', authorize('manager', 'admin'), getMyTeam);
 router.patch(
   '/:id',
   authorize('admin'),
-  [...workSettingsRules, ...profileRules, body('applyFrom', 'تاريخ تطبيق الدوام غير صحيح').optional({ values: 'falsy' }).matches(/^\d{4}-\d{2}-\d{2}$/)],
+  [...workSettingsRules, ...profileRules, effectiveFromRule('effectiveFrom')],
   validate,
   updateUser
 );

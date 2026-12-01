@@ -5,9 +5,64 @@ const asyncHandler = require('../utils/asyncHandler');
 const ApiError = require('../utils/ApiError');
 const { todayLocal } = require('../utils/dateUtils');
 const notifyEvents = require('../utils/notifyEvents');
+const { refreshDay } = require('../utils/attendanceDay');
 
 const todayStr = todayLocal;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+// e.g. "1 س 20 د"
+const minutesText = (minutes) => {
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return [h && `${h} س`, (m || !h) && `${m} د`].filter(Boolean).join(' ');
+};
+
+// The extra time a day's record shows (after its lateness was made up)
+const extraMinutesOf = (attendance) => (attendance.overtimeMinutes || 0) + (attendance.earlyArrivalMinutes || 0);
+
+// Can `hours` of overtime be asked for on this day's record? Never on a day
+// of an approved leave (مجاز); on a finished day, no more than the extra time
+// the punches show. Counts the day by the current rules first.
+const checkOvertimeDay = async (attendance, hours) => {
+  attendance.adoptLegacySession();
+  await refreshDay(attendance);
+  if (attendance.leaveDay?.request) {
+    throw new ApiError(
+      400,
+      `يوم ${attendance.date} ضمن إجازة معتمدة («${attendance.leaveDay.typeName}» رقم ${attendance.leaveDay.number})، فهو مجاز ولا يُحتسب فيه عمل إضافي`
+    );
+  }
+  if (attendance.date < todayStr()) {
+    const extra = extraMinutesOf(attendance);
+    // One minute of slack for hours written with two decimals
+    if (hours * 60 > extra + 1) {
+      throw new ApiError(
+        400,
+        extra
+          ? `سجلّ حضورك في ${attendance.date} يُظهر وقتاً إضافياً ${minutesText(extra)} فقط (بعد تعويض أي تأخير في اليوم نفسه)، فلا يمكن طلب أكثر منه`
+          : `سجلّ حضورك في ${attendance.date} لا يُظهر وقتاً إضافياً (بعد تعويض أي تأخير في اليوم نفسه)`
+      );
+    }
+  }
+};
+
+// What a reviewer needs next to each request: the extra time the day's
+// punches show, and whether the day is مجاز
+const withRecorded = (requests, records) => {
+  const byId = new Map(records.map((r) => [String(r._id), r]));
+  return requests.map((o) => {
+    const r = byId.get(String(o.attendance));
+    return {
+      ...o.toObject(),
+      recordedExtraMinutes: r ? extraMinutesOf(r) : null,
+      onLeaveDay: !!r?.leaveDay?.request,
+    };
+  });
+};
+const recordsFor = (requests) =>
+  Attendance.find({ _id: { $in: requests.map((o) => o.attendance) } })
+    .select('overtimeMinutes earlyArrivalMinutes leaveDay')
+    .lean();
 
 // @desc  Employee requests overtime for a given day's attendance (defaults to today)
 // @route POST /api/overtime/request
@@ -36,6 +91,7 @@ const requestOvertime = asyncHandler(async (req, res) => {
   if (attendance.overtimeRequested) {
     throw new ApiError(409, 'يوجد طلب عمل إضافي لهذا التاريخ مسبقاً');
   }
+  await checkOvertimeDay(attendance, requestedHours);
 
   const overtime = await Overtime.create({
     user: req.user._id,
@@ -96,6 +152,8 @@ const updateOvertime = asyncHandler(async (req, res) => {
     if (newAttendance.overtimeRequested && String(newAttendance._id) !== String(overtime.attendance)) {
       throw new ApiError(409, 'يوجد طلب عمل إضافي لهذا التاريخ مسبقاً');
     }
+    // Before anything is moved
+    await checkOvertimeDay(newAttendance, overtime.requestedHours);
 
     const oldAttendance = await Attendance.findById(overtime.attendance);
     if (oldAttendance && String(oldAttendance._id) !== String(newAttendance._id)) {
@@ -110,6 +168,10 @@ const updateOvertime = asyncHandler(async (req, res) => {
 
     overtime.date = date;
     overtime.attendance = newAttendance._id;
+  } else if (requestedHours !== undefined) {
+    // New hours on the same day
+    const day = await Attendance.findById(overtime.attendance);
+    if (day) await checkOvertimeDay(day, overtime.requestedHours);
   }
 
   await overtime.save();
@@ -138,7 +200,7 @@ const getPendingOvertime = asyncHandler(async (req, res) => {
     .populate('user', 'name email role manager')
     .sort({ createdAt: -1 });
 
-  res.json({ success: true, count: requests.length, requests });
+  res.json({ success: true, count: requests.length, requests: withRecorded(requests, await recordsFor(requests)) });
 });
 
 // @desc  Get all overtime requests (any status) visible to this manager/admin
@@ -155,7 +217,7 @@ const getAllOvertimeForReviewer = asyncHandler(async (req, res) => {
     .populate('user', 'name email role manager')
     .sort({ createdAt: -1 });
 
-  res.json({ success: true, count: requests.length, requests });
+  res.json({ success: true, count: requests.length, requests: withRecorded(requests, await recordsFor(requests)) });
 });
 
 // @desc  Approve or reject an overtime request
@@ -175,6 +237,12 @@ const reviewOvertime = asyncHandler(async (req, res) => {
   }
   if (overtime.status !== 'Pending') {
     throw new ApiError(409, 'تمت مراجعة هذا الطلب مسبقاً');
+  }
+  if (status === 'Approved') {
+    const day = await Attendance.findById(overtime.attendance).select('leaveDay date').lean();
+    if (day?.leaveDay?.request) {
+      throw new ApiError(409, `يوم ${day.date} ضمن إجازة معتمدة للموظف (مجاز)، فلا يُعتمد فيه عمل إضافي. ارفض الطلب، أو ألغِ الإجازة أولاً إن كان قد عمل فعلاً.`);
+    }
   }
 
   overtime.status = status;

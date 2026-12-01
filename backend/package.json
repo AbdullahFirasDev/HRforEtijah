@@ -13,6 +13,7 @@
     "notifications:migrate": "node utils/notificationsMigrate.js",
     "leaves:migrate": "node utils/leavesMigrate.js",
     "attendance:recalc": "node utils/recalcAttendance.js",
+    "schedule:history": "node utils/scheduleHistoryMigrate.js",
     "vapid-keys": "node utils/vapidKeys.js"
   },
   "dependencies": {

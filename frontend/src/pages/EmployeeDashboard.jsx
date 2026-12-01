@@ -60,7 +60,9 @@ export default function EmployeeDashboard() {
   const leaves = today?.leaves || [];
   const returnLeave = pendingReturn(leaves);
   const dueLeave = isWorking ? dueDeparture(leaves) : null;
-  const canPunchIn = !isWorking && (sessions.length < allowed || !!returnLeave);
+  // A day of an approved leave (إجازة): مجاز, no check-in
+  const onLeave = today?.onLeave || null;
+  const canPunchIn = !isWorking && !onLeave && (sessions.length < allowed || !!returnLeave);
   const nextPeriod = sessions.length + 1;
   const scheduleHours = shiftsText(today?.shifts);
   const todayWeekday = today ? new Date(`${today.date}T00:00:00Z`).getUTCDay() : null;
@@ -184,6 +186,8 @@ export default function EmployeeDashboard() {
       : 'تسجيل الانصراف'
     : returnLeave
       ? 'تأكيد عودتك من الزمنية'
+      : onLeave
+        ? 'مجاز اليوم'
       : canPunchIn
       ? nextPeriod > 1
         ? `بدء الفترة ${nextPeriod}`
@@ -216,7 +220,14 @@ export default function EmployeeDashboard() {
         </Alert>
       )}
 
-      {today?.dayOff && sessions.length === 0 && (
+      {onLeave && (
+        <Alert type="info" title={`أنت مجاز اليوم: ${onLeave.typeName}`}>
+          إجازتك رقم {onLeave.number} معتمدة ({onLeave.startDate === onLeave.endDate ? onLeave.startDate : `من ${onLeave.startDate} إلى ${onLeave.endDate}`})، فلا يُسجَّل لك حضور ولا
+          يُحتسب عليك شيء. إن استُدعيت إلى العمل فاطلب من الإدارة إلغاء الإجازة أولاً.
+        </Alert>
+      )}
+
+      {today?.dayOff && !onLeave && sessions.length === 0 && (
         <Alert type="info" title="اليوم يوم إجازتك الأسبوعية">
           إن طُلب منك العمل اليوم فسجّل حضورك كالمعتاد، وسيظهر سجلك بأنه عمل في يوم إجازة.
         </Alert>
@@ -418,7 +429,9 @@ export default function EmployeeDashboard() {
           </>
         ) : (
           <p className="empty-state">
-            {last?.punchOut?.auto
+            {onLeave
+              ? 'أنت مجاز اليوم، فلا حاجة لتسجيل الحضور.'
+              : last?.punchOut?.auto
               ? `أُغلق دوامك تلقائياً الساعة ${formatClockTime(last.punchOut.time)} لأنك لم تسجّل الانصراف. إن كنت ما زلت تعمل فأبلغ مديرك.`
               : today?.allowMultiplePunches && sessions.length >= allowed
                 ? `وصلت إلى الحد الأقصى لفترات اليوم (${allowed} فترات). نراك غداً!`

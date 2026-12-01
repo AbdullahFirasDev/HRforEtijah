@@ -24,6 +24,7 @@ const {
 const { applyPeriods, editView } = require('../utils/attendanceEdit');
 const { departureLeave } = require('../utils/timeLeave');
 const { encryptPrint, isFaceTaken, verifyFace } = require('../utils/faceData');
+const { approvedLeaves } = require('../utils/leaves');
 const notifyEvents = require('../utils/notifyEvents');
 
 const todayStr = todayLocal;
@@ -71,6 +72,14 @@ const punchIn = asyncHandler(async (req, res) => {
   if (current && current.date !== date) {
     throw new ApiError(409, 'حضورك مسجّل حالياً. سجّل الانصراف أولاً.');
   }
+  // A day of an approved leave is مجاز: nothing punched on it would count
+  const [onLeave] = await approvedLeaves([req.user._id], date, date);
+  if (onLeave) {
+    throw new ApiError(
+      409,
+      `أنت في إجازة معتمدة اليوم («${onLeave.typeName}» رقم ${onLeave.number})، فلا يُسجَّل لك حضور. إن استُدعيت إلى العمل فاطلب من الإدارة إلغاء الإجازة أولاً ثم سجّل حضورك.`
+    );
+  }
   const record = current || new Attendance({ user: req.user._id, date });
   record.adoptLegacySession();
   const leaves = await loadLeaves(record);
@@ -96,20 +105,22 @@ const punchIn = asyncHandler(async (req, res) => {
     // Back at work: the day has no last check-out yet
     record.punchOut = undefined;
   } else {
-    record.schedule = dayPlan(req.user, date);
+    // The first check-in of the day freezes its plan (locked from then on)
+    if (record.isNew || record.schedule?.hours == null) record.schedule = dayPlan(req.user, date);
     record.punchIn = { time: now, location };
   }
 
-  // Lateness before this check-in, by the current rules
-  const lateBefore = sessions.length ? recalcDay(record, leaves).lateMinutes : 0;
+  // Lateness before this check-in, by the current rules (as it happened,
+  // before any extra time of the day makes it up)
+  const lateBefore = sessions.length ? recalcDay(record, leaves).actual.lateMinutes : 0;
   sessions.push({ punchIn: { time: now, faceDistance, location, leave: returning?._id } });
   if (returning) returning.returnedAt = now;
-  recalcDay(record, leaves);
+  const lateAfter = recalcDay(record, leaves).actual.lateMinutes;
   record.autoCloseAt = autoCloseTime(record, now, leaves);
   await record.save();
   if (returning) await TimeLeave.updateOne({ _id: returning._id }, { $set: { returnedAt: now } });
   // Lateness this check-in added (late start, or back late from a time leave): the manager hears of it
-  const lateBy = (record.lateMinutes || 0) - lateBefore;
+  const lateBy = lateAfter - lateBefore;
   if (lateBy > 0) await notifyEvents.lateArrival(record, req.user, lateBy, now, { returning: !!returning });
 
   res.status(201).json({ success: true, attendance: record, returnedFrom: returning || null });
@@ -221,6 +232,8 @@ const getTodayStatus = asyncHandler(async (req, res) => {
   const leaves = await TimeLeave.find({ user: req.user._id, date, status: { $ne: 'Cancelled' } })
     .sort({ from: 1 })
     .lean();
+  // An approved leave (إجازة) today: the employee is مجاز and can't check in
+  const [onLeave] = await approvedLeaves([req.user._id], date, date);
 
   res.json({
     success: true,
@@ -237,8 +250,11 @@ const getTodayStatus = asyncHandler(async (req, res) => {
       maxSessions: allowedSessions(req.user, plan),
       closeGraceMinutes: AUTO_CLOSE_GRACE_MINUTES,
       extensionLimitHours: EXTENSION_LIMIT_HOURS,
-      week: weekPlan(req.user),
+      week: weekPlan(req.user, date),
       leaves,
+      onLeave: onLeave
+        ? { id: onLeave._id, number: onLeave.number, typeName: onLeave.typeName, startDate: onLeave.startDate, endDate: onLeave.endDate }
+        : null,
       recentMissed: missed.map((r) => ({
         id: r._id,
         date: r.date,

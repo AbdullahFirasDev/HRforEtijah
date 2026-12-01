@@ -1,10 +1,11 @@
 const Attendance = require('../models/Attendance');
 const Overtime = require('../models/Overtime');
 const TimeLeave = require('../models/TimeLeave');
-const { calculateHours, deriveStatus, STANDARD_SHIFT_HOURS } = require('./hours');
+const { deriveStatus, STANDARD_SHIFT_HOURS } = require('./hours');
+const { approvedLeaves } = require('./leaves');
 const { CALC_VERSION, dayMetrics } = require('./dayMetrics');
 const { APP_TIMEZONE, addDays, localMinutes, todayLocal, zonedInstant, endOfLocalDay } = require('./dateUtils');
-const { dayPlan, planShifts, samePlan, targetHours, toMinutes } = require('./schedule');
+const { planShifts, targetHours, toMinutes } = require('./schedule');
 const notifyEvents = require('./notifyEvents');
 
 // Day maths for one attendance record: worked hours, lateness, early leave,
@@ -48,30 +49,42 @@ const currentRecord = async (userId) => {
 const loadLeaves = (record) =>
   TimeLeave.find({ user: record.user?._id || record.user, date: record.date, status: 'Approved' }).lean();
 
-// Recomputes the day's totals from its periods and approved time leaves
-// (see utils/dayMetrics.js for how each minute is counted). Returns the
-// day's full breakdown.
+// The approved leave (إجازة) the record's day is part of, as saved on the
+// record (null when none). Nothing while the leave section isn't set up.
+const dayLeaveOf = async (record) => {
+  const [leave] = await approvedLeaves([record.user?._id || record.user], record.date, record.date);
+  return leave ? { request: leave._id, number: leave.number, typeName: leave.typeName } : null;
+};
+
+// Recomputes the day's totals from its periods, its approved time leaves
+// and whether it is part of an approved leave (`record.leaveDay`, kept up to
+// date by refreshDay); see utils/dayMetrics.js for how each minute is
+// counted. Time that is مجاز never counts as worked. Returns the day's full
+// breakdown.
 const recalcDay = (record, leaves = []) => {
   const plan = record.schedule;
   const { sessions } = record;
-
-  const worked = sessions.reduce(
-    (sum, s) => sum + (s.punchOut?.time ? calculateHours(s.punchIn.time, s.punchOut.time) : 0),
-    0
-  );
   record.missedPunchOut = sessions.some((s) => s.punchOut?.auto);
 
-  const metrics = dayMetrics({ date: record.date, plan, sessions, leaves });
+  const onLeave = !!record.leaveDay?.request;
+  const metrics = dayMetrics({ date: record.date, plan, sessions, leaves, onLeave });
   record.lateMinutes = metrics.lateMinutes;
   record.earlyLeaveMinutes = metrics.earlyLeaveMinutes;
   record.earlyArrivalMinutes = metrics.earlyArrivalMinutes;
   record.overtimeMinutes = metrics.overtimeMinutes;
   record.leaveMinutes = metrics.excusedMinutes;
+  record.shortMinutes = metrics.shortMinutes;
+  record.compensatedMinutes = metrics.compensatedMinutes;
+  record.actual = { ...metrics.actual };
+  record.ignoredMinutes = metrics.ignoredMinutes;
   record.calcVersion = CALC_VERSION;
 
-  record.totalHours = Math.round(worked * 100) / 100;
-  // Excused time counts towards completing the day, but not as overtime
-  record.status = deriveStatus(record.totalHours + metrics.excusedMinutes / 60, targetHours(plan));
+  // Worked time only: never the time of a leave or a time leave
+  record.totalHours = Math.round((metrics.workedMinutes / 60) * 100) / 100;
+  // مجاز time counts towards completing the day, but not as overtime
+  record.status = onLeave
+    ? 'OnLeave'
+    : deriveStatus(metrics.workedMinutes + metrics.excusedMinutes, metrics.targetMinutes);
   return metrics;
 };
 
@@ -125,7 +138,8 @@ const extendOpenSession = (record, open, now = new Date()) => {
 // cancelled): recompute the day and, if a period is open and not extended,
 // its closing time
 const refreshDay = async (record) => {
-  const leaves = await loadLeaves(record);
+  const [leaves, leaveDay] = await Promise.all([loadLeaves(record), dayLeaveOf(record)]);
+  record.leaveDay = leaveDay;
   recalcDay(record, leaves);
   const open = record.sessions[record.sessions.length - 1];
   if (open && !open.punchOut?.time && !open.extendedUntil && !open.extendedAt) {
@@ -133,26 +147,27 @@ const refreshDay = async (record) => {
   }
 };
 
-// Recomputes a user's recorded days from `from` to `to` on their current
-// schedule (days are otherwise frozen on the plan of their first check-in).
-// Returns how many days changed plan.
-const reapplySchedule = async (user, from, to) => {
-  const records = await Attendance.find({ user: user._id, date: { $gte: from, $lte: to } });
-  let changed = 0;
+// After an approved leave (إجازة) began or stopped covering `from`..`to`
+// (approved, cancelled, revoked): the recorded days in it are recomputed, as
+// مجاز or as normal days again. Returns how many were recomputed.
+const refreshLeaveDays = async (userId, from, to) => {
+  const records = await Attendance.find({ user: userId, date: { $gte: from, $lte: to } });
   for (const record of records) {
-    const plan = dayPlan(user, record.date);
-    const hadPlan = record.schedule?.hours != null;
-    if (hadPlan && samePlan(record.schedule, plan)) continue;
     record.adoptLegacySession();
-    record.schedule = plan;
     await refreshDay(record);
     await record.save();
-    // A new target changes how much extra time an extension gave
-    await syncExtendedOvertime(record);
-    changed += 1;
+    // A pending system overtime request for an extension follows the day
+    // (none is filed afresh for a past day)
+    await syncExtendedOvertime(record, { create: false });
   }
-  return changed;
+  return records.length;
 };
+
+// Deliberately, there is no way to re-plan recorded days on a newer
+// schedule: a recorded day keeps the plan it was recorded on (locked in
+// models/Attendance.js), and a schedule change applies from today on only.
+// Re-planning past days is what once turned working Saturdays into "days
+// off worked" paid as overtime.
 
 // Closes every period whose closing time (plus the grace minutes) has passed.
 // Runs before attendance is read or changed, so nobody sees (or extends) a
@@ -190,8 +205,9 @@ const closeOverduePeriods = async () => {
 
 const AUTO_OVERTIME_REASON = 'تمديد الوقت بعد نهاية الدوام';
 const extendedSessions = (record) => record.sessions.filter((s) => s.extendedAt || s.extendedUntil);
-// What the day gives beyond its target, after any lateness is made up
-const netExtraMinutes = (record) => Math.max(0, Math.round((record.totalHours - targetHours(record.schedule)) * 60));
+// What the day gives beyond its plan, after its lateness and early leave are
+// made up (the saved counts are after the offset, see utils/dayMetrics.js)
+const netExtraMinutes = (record) => (record.overtimeMinutes || 0) + (record.earlyArrivalMinutes || 0);
 const toHours = (minutes) => Math.round((minutes / 60) * 100) / 100;
 
 // Time worked past the plan after the employee extended their period becomes
@@ -213,13 +229,15 @@ const requestExtendedOvertime = async (record) => {
   return overtime;
 };
 
-// After an admin corrected a closed day's times (or its plan changed): the
-// overtime request the system filed for an extension follows the new hours
-// while it is still waiting for a decision (removed when too little is left),
-// and an extended day that now has enough extra time gets one. Requests the
-// employee wrote themselves, and decided ones, are never touched. Saves the
-// record when it changes it; returns { created, updated, removed }.
-const syncExtendedOvertime = async (record) => {
+// After an admin corrected a closed day's times (or an approved leave began
+// or stopped covering it): the overtime request the system filed for an
+// extension follows the new hours while it is still waiting for a decision
+// (removed when too little is left). With `create` (only for an admin's own
+// correction of that day's times), an extended day that now has enough extra
+// time gets one; nothing else ever files a request for a past day. Requests
+// the employee wrote themselves, and decided ones, are never touched. Saves
+// the record when it changes it; returns { created, updated, removed }.
+const syncExtendedOvertime = async (record, { create = true } = {}) => {
   const out = { created: null, updated: null, removed: null };
   const last = record.sessions[record.sessions.length - 1];
   if (!last?.punchOut?.time) return out; // still open: settled at check-out
@@ -246,7 +264,7 @@ const syncExtendedOvertime = async (record) => {
       out.removed = overtime;
     }
   }
-  out.created = await requestExtendedOvertime(record);
+  if (create) out.created = await requestExtendedOvertime(record);
   await record.save();
   return out;
 };
@@ -257,11 +275,12 @@ module.exports = {
   currentRecord,
   extendOpenSession,
   loadLeaves,
+  dayLeaveOf,
   recalcDay,
+  refreshLeaveDays,
   autoCloseTime,
   closeOpenSession,
   refreshDay,
-  reapplySchedule,
   closeOverduePeriods,
   requestExtendedOvertime,
   syncExtendedOvertime,

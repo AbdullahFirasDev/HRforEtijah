@@ -72,7 +72,21 @@ export const attendanceNotes = (r) => {
       variant: 'danger',
     },
     r.overtimeMinutes > 0 && { key: 'overtime', text: `إضافي ${formatMinutes(r.overtimeMinutes)}`, variant: 'info' },
-    r.leaveMinutes > 0 && { key: 'leave', text: `زمنية ${formatMinutes(r.leaveMinutes)}`, variant: 'info' },
+    // Extra time that made up lateness / early leave the same day (the counts above are after it)
+    r.compensatedMinutes > 0 && {
+      key: 'compensated',
+      text: `عُوِّض ${formatMinutes(r.compensatedMinutes)} من التأخير بالوقت الإضافي`,
+      variant: 'muted',
+    },
+    // Approved leave: مجاز, never work
+    r.leaveDay?.request && { key: 'leaveDay', text: `مجاز: ${r.leaveDay.typeName}`, variant: 'info' },
+    r.onLeave && { key: 'leaveDay', text: `مجاز: ${r.onLeave.typeName}`, variant: 'info' },
+    r.leaveMinutes > 0 && { key: 'leave', text: `مجاز بزمنية ${formatMinutes(r.leaveMinutes)}`, variant: 'info' },
+    r.ignoredMinutes > 0 && {
+      key: 'ignored',
+      text: `حضور خلال وقت المجاز ${formatMinutes(r.ignoredMinutes)} (غير محتسب)`,
+      variant: 'warning',
+    },
     (r.edited ?? r.edits?.length > 0) && { key: 'edited', text: 'معدّل يدوياً', variant: 'muted' },
     periods > 1 && { key: 'periods', text: periods === 2 ? 'فترتان' : `${periods} فترات`, variant: 'muted' },
   ].filter(Boolean);

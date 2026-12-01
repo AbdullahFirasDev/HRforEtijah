@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useSelector } from 'react-redux';
 import { selectCurrentUser } from '../features/auth/authSlice';
-import { useGetTimesheetQuery, useGetTimesheetSummaryQuery, useReapplyScheduleMutation } from '../features/api/timesheetApi';
+import { useGetTimesheetQuery, useGetTimesheetSummaryQuery } from '../features/api/timesheetApi';
 import PageHeader from '../components/PageHeader';
 import DataTable from '../components/DataTable';
 import Loading from '../components/Loading';
@@ -18,6 +18,7 @@ const STATES = {
   present: { label: 'حاضر', variant: 'success' },
   offWorked: { label: 'عمل في إجازة', variant: 'info' },
   absent: { label: 'غائب', variant: 'danger' },
+  excused: { label: 'مجاز (زمنية)', variant: 'leave' },
   onLeave: { label: 'مجاز', variant: 'leave' },
   off: { label: 'إجازة', variant: 'muted' },
   pending: { label: 'لم يحضر بعد', variant: 'warning' },
@@ -39,16 +40,45 @@ const planText = (dayOff, shifts) => (dayOff ? 'إجازة' : shiftsText(shifts)
 
 // e.g. "+1 س 30 د", "−45 د", "0"
 const signedMinutes = (m) => (m ? `${m > 0 ? '+' : '−'}${formatMinutes(Math.abs(m))}` : '0');
-const daysText = (n) => `${n} ${n === 1 ? 'يوم' : n === 2 ? 'يومان' : 'أيام'}`;
+const daysText = (n) => (n === 1 ? 'يوم واحد' : n === 2 ? 'يومان' : n >= 3 && n <= 10 ? `${n} أيام` : `${n} يوماً`);
 const countText = (days, minutes) => (days ? `${daysText(days)} · ${formatMinutes(minutes)}` : '-');
 const minutesCell = (m) => (m ? formatMinutes(m) : '-');
 
-// The approved leave on the day: "اعتيادية · 2026-0007", or a note that the
-// employee worked during it anyway
+// Lateness, early leave and extra time are shown after the offset: the day's
+// extra time first makes up its lateness. `actual` holds the counts before it.
+const actualOf = (d, key) => d.actual?.[key] ?? d[key];
+const offsetNote = (d, key) => {
+  const before = actualOf(d, key);
+  return before !== d[key] ? `فعلياً ${formatMinutes(before)}` : '';
+};
+// variant: the badge colour; extra: an extra-time column (its minutes went to
+// make up lateness) rather than time owed (made up by extra time)
+const offsetCell = (d, key, variant, extra = false) => {
+  const note = offsetNote(d, key);
+  if (!d[key] && !note) return '-';
+  return (
+    <span className="cell-stack">
+      {d[key] ? variant ? <span className={`badge ${variant}`}>{formatMinutes(d[key])}</span> : formatMinutes(d[key]) : <span>0</span>}
+      {note && <small className="cell-sub">{note}{extra ? '، ذهب منه للتعويض' : '، عُوِّض بالإضافي'}</small>}
+    </span>
+  );
+};
+const offsetValue = (d, key) => [minutesCell(d[key]), offsetNote(d, key)].filter(Boolean).join(' · ');
+
+// The approved leave on the day: "مجاز: اعتيادية · 2026-0007", or a weekly day
+// off inside it that the leave doesn't count
 const leaveNote = (d) => {
   if (!d.leave) return '';
-  const what = `${d.leave.typeName}${d.leave.paid ? '' : ' (بدون راتب)'}`;
-  return d.state === 'onLeave' ? `${what} · ${d.leave.number}` : `عمل خلال إجازة مقبولة: ${what}`;
+  const what = `${d.leave.typeName}${d.leave.paid ? '' : ' (بدون راتب)'} · ${d.leave.number}`;
+  return d.leave.counted ? `مجاز: ${what}` : `يوم إجازة أسبوعية ضمن إجازة ${what}`;
+};
+
+// Checked in during مجاز time: shown, never counted as work or overtime
+const ignoredNote = (d) => {
+  if (!d.ignoredMinutes) return '';
+  return d.leave
+    ? `سجّل حضوراً ${formatMinutes(d.ignoredMinutes)} خلال إجازة معتمدة: لم يُحتسب`
+    : `حضور ${formatMinutes(d.ignoredMinutes)} خلال الزمنية: مجاز، لم يُحتسب عملاً`;
 };
 
 // The notes a timesheet day shows, in the shape attendanceNotes() reads
@@ -62,12 +92,12 @@ const dayNotes = (d) => ({
 
 // The day's approved time leaves (زمنيات)
 const approvedLeaves = (d) => d.timeLeaves.filter((l) => l.status === 'Approved');
-// e.g. "زمنية 10:00 ص – 12:00 م (تأخير عن بداية الدوام)، محتسب 2 س"
+// e.g. "زمنية 10:00 ص – 12:00 م (تأخير عن بداية الدوام)، مجاز 2 س"
 const approvedLeavesText = (d) => {
   const list = approvedLeaves(d);
   if (!list.length) return '';
   const what = list.map((l) => `زمنية ${formatClock(l.from)} – ${formatClock(l.to)} (${leaveTypeLabel(l.type)})`).join('، ');
-  return d.leaveMinutes ? `${what}، محتسب ${formatMinutes(d.leaveMinutes)}` : what;
+  return d.leaveMinutes ? `${what}، مجاز ${formatMinutes(d.leaveMinutes)}` : what;
 };
 
 // Time leaves of the day not decided yet, e.g. "زمنية بانتظار القرار 10:00–12:00"
@@ -89,13 +119,15 @@ function NoteBadges({ day }) {
   const notes = attendanceNotes(dayNotes(day));
   const short = shortText(day);
   const pending = pendingLeavesText(day);
-  if (!notes.length && !short && !pending && !day.overtimeRequest && !day.planOutdated && !day.wrongDay && !day.leave) return '-';
+  const ignored = ignoredNote(day);
+  if (!notes.length && !short && !pending && !ignored && !day.overtimeRequest && !day.planOutdated && !day.wrongDay && !day.leave) return '-';
   return (
     <span className="notes-cell">
-      {day.leave && <span className={`badge ${day.state === 'onLeave' ? 'muted' : 'info'}`}>{leaveNote(day)}</span>}
+      {day.leave && <span className="badge info">{leaveNote(day)}</span>}
+      {ignored && <span className="badge warning">{ignored}</span>}
       {short && <span className="badge danger">{short}</span>}
       {pending && <span className="badge warning">{pending}</span>}
-      {day.planOutdated && <span className="badge warning">حُسب على دوام سابق</span>}
+      {day.planOutdated && <span className="badge warning">حُسب على دوام مختلف</span>}
       {day.wrongDay && <span className="badge danger">تاريخ لا يطابق وقت الحضور</span>}
       {notes.map((n) => (
         <span key={n.key} className={`badge ${n.variant}`}>
@@ -117,18 +149,24 @@ function Totals({ totals }) {
     {
       label: 'ساعات العمل / المطلوبة (للأيام المنتهية)',
       value: `${formatMinutes(t.workedMinutes)} / ${formatMinutes(t.targetMinutes)}`,
-      sub: `المطلوب للشهر كاملاً حسب الجدول: ${formatMinutes(t.monthTargetMinutes)}`,
+      sub: `لا تشمل وقت المجاز · المطلوب للشهر كاملاً حسب الجدول (عدا أيام الإجازات): ${formatMinutes(t.monthTargetMinutes)}`,
     },
     {
       label: 'الفرق (الرصيد)',
       value: signedMinutes(t.balanceMinutes),
       tone: t.balanceMinutes < 0 ? 'neg' : 'pos',
-      sub: `= ساعات العمل ${formatMinutes(t.workedMinutes)} + الزمنيات المحتسبة ${formatMinutes(t.leaveMinutes)} − المطلوب ${formatMinutes(t.targetMinutes)}`,
+      sub: `= ساعات العمل ${formatMinutes(t.workedMinutes)} + المجاز بالزمنيات ${formatMinutes(t.leaveMinutes)} − المطلوب ${formatMinutes(t.targetMinutes)}`,
     },
     {
-      label: 'أيام الحضور / الغياب / الإجازة',
-      value: `${t.presentDays} / ${t.absentDays} / ${t.offDays}`,
-      sub: t.onLeaveDays ? `مجاز (إجازات مقبولة): ${daysText(t.onLeaveDays)}` : undefined,
+      label: 'أيام الحضور / الغياب / المجاز',
+      value: `${t.presentDays} / ${t.absentDays} / ${t.onLeaveDays + (t.excusedDays || 0)}`,
+      sub: [
+        `إجازة أسبوعية: ${daysText(t.offDays)}`,
+        t.offWorkedDays ? `عمل في يوم إجازته: ${daysText(t.offWorkedDays)}` : '',
+        t.excusedDays ? `منها بزمنية ليوم كامل: ${daysText(t.excusedDays)}` : '',
+      ]
+        .filter(Boolean)
+        .join(' · '),
     },
     {
       label: 'الانصراف التلقائي (لم يسجّل الانصراف)',
@@ -162,6 +200,13 @@ function Totals({ totals }) {
       sub: 'بلا زمنية، أو فترة دوام لم يحضرها',
     },
     t.absentMinutes > 0 && { key: 'absent', label: 'الغياب', sign: -1, days: t.absentDays, minutes: t.absentMinutes, sub: 'أيام دوام بلا حضور' },
+  ].filter(Boolean);
+  // Before the offset, for the note under the breakdown
+  const actual = [
+    t.actualLateMinutes && `التأخير ${formatMinutes(t.actualLateMinutes)}`,
+    t.actualEarlyLeaveMinutes && `الانصراف المبكر ${formatMinutes(t.actualEarlyLeaveMinutes)}`,
+    t.actualEarlyArrivalMinutes && `الحضور المبكر ${formatMinutes(t.actualEarlyArrivalMinutes)}`,
+    t.actualOvertimeMinutes && `الإضافي ${formatMinutes(t.actualOvertimeMinutes)}`,
   ].filter(Boolean);
 
   return (
@@ -197,7 +242,7 @@ function Totals({ totals }) {
             <span>الزمنيات المعتمدة</span>
             <small>
               {t.timeLeaveCount
-                ? `في ${daysText(t.timeLeaveDays)} · ${formatMinutes(t.timeLeaveRequestedMinutes)}، محتسب منها ${formatMinutes(t.leaveMinutes)} (لا تُحسب تأخيراً)`
+                ? `في ${daysText(t.timeLeaveDays)} · ${formatMinutes(t.timeLeaveRequestedMinutes)}، مجاز منها ${formatMinutes(t.leaveMinutes)} (لا تُحسب تأخيراً ولا عملاً)`
                 : 'لم تُعتمد زمنيات في هذه الفترة'}
               {t.timeLeavePendingCount ? ` · ${t.timeLeavePendingCount} بانتظار القرار` : ''}
             </small>
@@ -214,6 +259,18 @@ function Totals({ totals }) {
           </span>
         </div>
       </div>
+      {t.compensatedMinutes > 0 && (
+        <p className="form-note">
+          المقاصة: في {daysText(t.compensatedDays)} عوّض الوقت الإضافي والحضور المبكر {formatMinutes(t.compensatedMinutes)} من التأخير
+          والانصراف المبكر في اليوم نفسه، فلا يُحسب الوقت نفسه تأخيراً وإضافياً معاً. الأرقام أعلاه بعد المقاصة
+          {actual.length ? ` (قبلها: ${actual.join('، ')})` : ''}.
+        </p>
+      )}
+      {t.excusedDays > 0 && (
+        <p className="form-note">
+          {daysText(t.excusedDays)} بلا حضور غطّتها زمنيات معتمدة بالكامل، فلم تُحسب غياباً.
+        </p>
+      )}
       {t.todayInProgress && <p className="form-note">اليوم لم ينتهِ بعد، فلا يدخل في المجاميع حتى نهاية الدوام.</p>}
     </>
   );
@@ -224,8 +281,6 @@ function TimesheetDetail({ userId, range, onBack, canEdit, canGrant }) {
   const [editing, setEditing] = useState(null); // the day being corrected
   const [leaveDay, setLeaveDay] = useState(null); // the day getting a time leave
   const [saved, setSaved] = useState('');
-  const [reapply, { isLoading: reapplying }] = useReapplyScheduleMutation();
-  const [reapplyError, setReapplyError] = useState('');
   if (isLoading) return <Loading />;
   if (isError) return <Alert type="error">{error?.data?.message || 'تعذر تحميل الكشف الشهري.'}</Alert>;
 
@@ -246,11 +301,11 @@ function TimesheetDetail({ userId, range, onBack, canEdit, canGrant }) {
       label: 'الدوام المحدد',
       wrap: true,
       value: (d) =>
-        (d.dayOff ? 'إجازة' : shiftsText(d.shifts) || 'دوام مرن') + (d.planOutdated ? ` (الجدول الحالي: ${planText(d.currentDayOff, d.currentShifts)})` : ''),
+        (d.dayOff ? 'إجازة' : shiftsText(d.shifts) || 'دوام مرن') + (d.planOutdated ? ` (الدوام الساري ذلك اليوم: ${planText(d.currentDayOff, d.currentShifts)})` : ''),
       render: (d) => (
         <span className="cell-stack">
           <span>{planText(d.dayOff, d.shifts)}</span>
-          {d.planOutdated && <small className="cell-warning">الجدول الحالي: {planText(d.currentDayOff, d.currentShifts)}</small>}
+          {d.planOutdated && <small className="cell-warning">الدوام الساري ذلك اليوم: {planText(d.currentDayOff, d.currentShifts)}</small>}
         </span>
       ),
     },
@@ -262,27 +317,46 @@ function TimesheetDetail({ userId, range, onBack, canEdit, canGrant }) {
     },
     {
       key: 'hours',
-      label: 'الساعات / المطلوب',
-      value: (d) => `${minutesCell(d.workedMinutes)} / ${minutesCell(d.targetMinutes)}`,
+      label: 'العمل / المطلوب',
+      value: (d) =>
+        d.state === 'onLeave'
+          ? 'مجاز'
+          : `${minutesCell(d.workedMinutes)} / ${minutesCell(d.targetMinutes)}` + (d.leaveMinutes ? ` · مجاز ${formatMinutes(d.leaveMinutes)}` : ''),
+      render: (d) =>
+        d.state === 'onLeave' ? (
+          <span className="badge leave">مجاز</span>
+        ) : (
+          <span className="cell-stack">
+            <span>
+              {minutesCell(d.workedMinutes)} / {minutesCell(d.targetMinutes)}
+            </span>
+            {d.leaveMinutes > 0 && <small className="cell-sub">+ مجاز {formatMinutes(d.leaveMinutes)}</small>}
+          </span>
+        ),
     },
-    { key: 'earlyArrival', label: 'حضور مبكر', value: (d) => minutesCell(d.earlyArrivalMinutes) },
+    {
+      key: 'earlyArrival',
+      label: 'حضور مبكر',
+      value: (d) => offsetValue(d, 'earlyArrivalMinutes'),
+      render: (d) => offsetCell(d, 'earlyArrivalMinutes', null, true),
+    },
     {
       key: 'late',
       label: 'تأخير',
-      value: (d) => minutesCell(d.lateMinutes),
-      render: (d) => (d.lateMinutes ? <span className="badge warning">{formatMinutes(d.lateMinutes)}</span> : '-'),
+      value: (d) => offsetValue(d, 'lateMinutes'),
+      render: (d) => offsetCell(d, 'lateMinutes', 'warning'),
     },
     {
       key: 'earlyLeave',
       label: 'انصراف مبكر',
-      value: (d) => minutesCell(d.earlyLeaveMinutes),
-      render: (d) => (d.earlyLeaveMinutes ? <span className="badge warning">{formatMinutes(d.earlyLeaveMinutes)}</span> : '-'),
+      value: (d) => offsetValue(d, 'earlyLeaveMinutes'),
+      render: (d) => offsetCell(d, 'earlyLeaveMinutes', 'warning'),
     },
     {
       key: 'overtime',
       label: 'إضافي',
-      value: (d) => minutesCell(d.overtimeMinutes),
-      render: (d) => (d.overtimeMinutes ? <span className="badge info">{formatMinutes(d.overtimeMinutes)}</span> : '-'),
+      value: (d) => offsetValue(d, 'overtimeMinutes'),
+      render: (d) => offsetCell(d, 'overtimeMinutes', 'info', true),
     },
     {
       key: 'timeLeaves',
@@ -305,7 +379,7 @@ function TimesheetDetail({ userId, range, onBack, canEdit, canGrant }) {
                 </small>
               </span>
             ))}
-            {d.leaveMinutes > 0 && <small>محتسب: {formatMinutes(d.leaveMinutes)}</small>}
+            {d.leaveMinutes > 0 && <small>مجاز: {formatMinutes(d.leaveMinutes)}</small>}
           </span>
         );
       },
@@ -336,6 +410,7 @@ function TimesheetDetail({ userId, range, onBack, canEdit, canGrant }) {
       value: (d) =>
         [
           leaveNote(d),
+          ignoredNote(d),
           shortText(d),
           pendingLeavesText(d),
           notesText(dayNotes(d)),
@@ -385,17 +460,7 @@ function TimesheetDetail({ userId, range, onBack, canEdit, canGrant }) {
     });
   }
 
-  const recalculate = async () => {
-    setSaved('');
-    setReapplyError('');
-    try {
-      const res = await reapply({ userId: data.user.id, from: range.from, to: range.to }).unwrap();
-      setSaved(`أُعيد حساب ${res.changed} من أيام ${data.user.name} حسب جدول دوامه الحالي.`);
-    } catch (err) {
-      setReapplyError(err?.data?.message || 'تعذرت إعادة الحساب. حاول مرة أخرى.');
-    }
-  };
-  const { outdatedDays, wrongDays } = data.totals;
+  const { outdatedDays, wrongDays, punchedOnLeaveDays } = data.totals;
 
   return (
     <>
@@ -410,30 +475,27 @@ function TimesheetDetail({ userId, range, onBack, canEdit, canGrant }) {
       <Alert type="success" onClose={() => setSaved('')}>
         {saved}
       </Alert>
-      <Alert type="error" onClose={() => setReapplyError('')}>
-        {reapplyError}
-      </Alert>
       {outdatedDays > 0 && (
         <div className="schedule-mismatch" role="status">
           <p>
             <strong>
-              {outdatedDays === 1 ? 'يوم واحد' : `${outdatedDays} أيام`} في هذا الشهر حُسب على دوام يختلف عن جدول {data.user.name} الحالي.
+              {outdatedDays === 1 ? 'يوم واحد' : `${outdatedDays} أيام`} في هذا الشهر محفوظ على دوام يختلف عن سجل دوام {data.user.name}.
             </strong>{' '}
-            سُجّلت قبل تحديد جدوله أو تعديله، فبقيت على الدوام الذي كان ساري المفعول وقتها (معلَّمة بـ «حُسب على دوام سابق»).
+            دوام كل يوم يُثبَّت عند تسجيله ولا يتغير بعدها بأي تعديل لجدول الدوام، فتبقى هذه الأيام محسوبة على دوامها المحفوظ (معلَّمة بـ «حُسب
+            على دوام مختلف»). راجعها مع مسؤول النظام إن بدت غير صحيحة.
           </p>
-          {canEdit ? (
-            <button type="button" className="btn btn-sm" disabled={reapplying} onClick={recalculate}>
-              {reapplying ? 'جارٍ إعادة الحساب...' : 'إعادة حساب هذه الأيام حسب الجدول الحالي'}
-            </button>
-          ) : (
-            <p className="form-note">يستطيع مسؤول النظام إعادة حسابها حسب الجدول الحالي.</p>
-          )}
         </div>
       )}
       {wrongDays > 0 && (
         <Alert type="warning" title="أيام بتاريخ غير مطابق">
           {wrongDays === 1 ? 'سجلّ واحد' : `${wrongDays} سجلات`} حضور مساءً قبل تصحيح توقيت النظام فظهر في اليوم التالي (معلَّم بـ «تاريخ
           لا يطابق وقت الحضور»). {canEdit ? 'راجع أوقاته وعدّلها أو احذف السجل.' : 'أبلغ مسؤول النظام لمراجعته.'}
+        </Alert>
+      )}
+      {punchedOnLeaveDays > 0 && (
+        <Alert type="warning" title="حضور خلال إجازة معتمدة">
+          سجّل {data.user.name} حضوراً في {daysText(punchedOnLeaveDays)} من أيام إجازة معتمدة. هذه الأيام «مجاز» ولا يُحتسب حضورها عملاً
+          ولا إضافياً. إن كان قد عمل فعلاً (استُدعي إلى العمل) فألغِ الإجازة من «إدارة الإجازات»، فيُعاد حساب تلك الأيام كأيام دوام.
         </Alert>
       )}
       {editing && (
@@ -491,12 +553,16 @@ function TimesheetSummary({ range, onOpen }) {
       render: (e) => (
         <span className="cell-stack">
           <strong>{e.user.name}</strong>
-          {e.totals.outdatedDays > 0 && <small className="cell-warning">{e.totals.outdatedDays} يوم على دوام سابق</small>}
+          {e.totals.outdatedDays > 0 && <small className="cell-warning">{e.totals.outdatedDays} يوم على دوام مختلف</small>}
         </span>
       ),
     },
     { key: 'days', label: 'حضور / غياب', value: (e) => `${e.totals.presentDays} / ${e.totals.absentDays}` },
-    { key: 'onLeave', label: 'مجاز', value: (e) => (e.totals.onLeaveDays ? String(e.totals.onLeaveDays) : '-') },
+    {
+      key: 'onLeave',
+      label: 'مجاز (أيام)',
+      value: (e) => (e.totals.onLeaveDays + e.totals.excusedDays ? String(e.totals.onLeaveDays + e.totals.excusedDays) : '-'),
+    },
     {
       key: 'hours',
       label: 'الساعات / المطلوب',
@@ -514,6 +580,11 @@ function TimesheetSummary({ range, onOpen }) {
     { key: 'late', label: 'التأخير', value: (e) => countText(e.totals.lateDays, e.totals.lateMinutes) },
     { key: 'earlyLeave', label: 'انصراف مبكر', value: (e) => countText(e.totals.earlyLeaveDays, e.totals.earlyLeaveMinutes) },
     { key: 'overtime', label: 'الإضافي', value: (e) => minutesCell(e.totals.overtimeMinutes) },
+    {
+      key: 'compensated',
+      label: 'المقاصة',
+      value: (e) => countText(e.totals.compensatedDays, e.totals.compensatedMinutes),
+    },
     {
       key: 'leaves',
       label: 'عدد الزمنيات',
